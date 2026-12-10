@@ -638,3 +638,181 @@ mod tests {
         rebuild(&["a", "b"], &["b", "a"]);
     }
 }
+
+#[cfg(test)]
+mod child_order_tests {
+    use super::*;
+    use crate::{Layout, Length, Rectangle, Size, layout, mouse, renderer};
+
+    type Boxed = Box<dyn Widget<(), (), ()>>;
+
+    struct ProbeState(&'static str);
+
+    /// Stateful leaf. The state keeps the label of the widget that made it.
+    struct Probe {
+        label: &'static str,
+        name: Option<&'static str>,
+    }
+
+    impl Widget<(), (), ()> for Probe {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            _renderer: &(),
+            _limits: &layout::Limits,
+        ) -> layout::Node {
+            let _ = tree.state.downcast_ref::<ProbeState>();
+            layout::Node::default()
+        }
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut (),
+            _theme: &(),
+            _style: &renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+        fn tag(&self) -> Tag {
+            Tag::of::<ProbeState>()
+        }
+        fn state(&self) -> State {
+            State::new(ProbeState(self.label))
+        }
+        fn id(&self) -> Option<Id> {
+            self.name.map(Id::new)
+        }
+    }
+
+    /// Container that indexes `tree.children[0]`, like `Scrollable`.
+    struct Wrap {
+        name: Option<&'static str>,
+        content: Boxed,
+    }
+
+    impl Widget<(), (), ()> for Wrap {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Shrink, Length::Shrink)
+        }
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            renderer: &(),
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            self.content.layout(&mut tree.children[0], renderer, limits)
+        }
+        fn draw(
+            &self,
+            _tree: &Tree,
+            _renderer: &mut (),
+            _theme: &(),
+            _style: &renderer::Style,
+            _layout: Layout<'_>,
+            _cursor: mouse::Cursor,
+            _viewport: &Rectangle,
+        ) {
+        }
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(self.content.as_ref())]
+        }
+        fn diff(&mut self, tree: &mut Tree) {
+            tree.diff_children(std::slice::from_mut(&mut self.content));
+        }
+        fn id(&self) -> Option<Id> {
+            self.name.map(Id::new)
+        }
+    }
+
+    fn named(label: &'static str, name: &'static str) -> Boxed {
+        Box::new(Probe {
+            label,
+            name: Some(name),
+        })
+    }
+
+    fn unnamed(label: &'static str) -> Boxed {
+        Box::new(Probe { label, name: None })
+    }
+
+    fn nested(label: &'static str, name: &'static str) -> Boxed {
+        Box::new(Wrap {
+            name: Some(name),
+            content: Box::new(Wrap {
+                name: None,
+                content: Box::new(Wrap {
+                    name: None,
+                    content: unnamed(label),
+                }),
+            }),
+        })
+    }
+
+    /// Does the same steps as `UserInterface::build`: take the named states,
+    /// diff, then lay out every child.
+    fn rebuild(before: &[Boxed], after: &mut [Boxed]) -> Vec<Tree> {
+        let mut tree = Tree::empty();
+        tree.children = before.iter().map(|w| Tree::new(w.as_ref())).collect();
+
+        NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
+        tree.diff_children(after);
+        NAMED.with(|named| named.borrow_mut().clear());
+
+        assert_eq!(tree.children.len(), after.len());
+        for (widget, child) in after.iter_mut().zip(&mut tree.children) {
+            let _ = widget.layout(child, &(), &layout::Limits::NONE);
+        }
+        tree.children
+    }
+
+    fn label(tree: &Tree) -> &'static str {
+        match tree.children.first() {
+            Some(child) => label(child),
+            None => tree.state.downcast_ref::<ProbeState>().0,
+        }
+    }
+
+    fn labels(trees: &[Tree]) -> Vec<&'static str> {
+        trees.iter().map(label).collect()
+    }
+
+    #[test]
+    fn nested_content_survives_removal_above() {
+        let before = [nested("a1", "a"), nested("b1", "b"), nested("c1", "c")];
+        let mut after = [nested("b2", "b"), nested("c2", "c")];
+
+        assert_eq!(labels(&rebuild(&before, &mut after)), ["b1", "c1"]);
+    }
+
+    #[test]
+    fn insert_above_two_named_children() {
+        let before = [named("a1", "a"), named("b1", "b")];
+        let mut after = [named("n2", "n"), named("a2", "a"), named("b2", "b")];
+
+        assert_eq!(labels(&rebuild(&before, &mut after)), ["n2", "a1", "b1"]);
+    }
+
+    #[test]
+    fn unnamed_children_match_by_position() {
+        let before = [unnamed("x1"), unnamed("y1")];
+
+        let mut grown = [unnamed("x2"), unnamed("y2"), unnamed("z2")];
+        assert_eq!(labels(&rebuild(&before, &mut grown)), ["x1", "y1", "z2"]);
+
+        let mut shrunk = [unnamed("y2")];
+        assert_eq!(labels(&rebuild(&before, &mut shrunk)), ["x1"]);
+    }
+
+    #[test]
+    fn named_insert_keeps_unnamed_and_named_siblings() {
+        let before = [unnamed("x1"), named("a1", "a")];
+        let mut after = [unnamed("x2"), named("n2", "n"), named("a2", "a")];
+
+        assert_eq!(labels(&rebuild(&before, &mut after)), ["x1", "n2", "a1"]);
+    }
+}
